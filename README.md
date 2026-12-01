@@ -20,7 +20,7 @@
 
 Most short-form TikTok scripts fail before the 5-second mark because creators guess what works instead of extracting real patterns from top performers in their exact niche.
 
-`tiktok-viral-skill` gives Antigravity a **universal, zero-API workflow for any TikTok vertical** (Tech & AI, Business & Finance, Food & Culinary, Science & Psychology, Skincare & Health, History & Storytelling, or Personal Branding). Instead of watching dozens of videos manually or paying for scraping APIs, the skill pulls creator metadata and native `.vtt` subtitles directly from TikTok, normalizes performance against each channel's median views, and synthesizes a custom **`niche-playbook.md`** plus a strict **100-point script QA rubric**.
+`tiktok-viral-skill` gives Antigravity a **universal, zero-API workflow for any TikTok vertical** (Fashion & Outfits, Tech & AI, Business & Finance, Food & Culinary, Science & Psychology, Skincare & Health, History & Storytelling, or Personal Branding). Even when you only provide a topic without naming accounts, the skill **auto-discovers and probes candidate creators**, verifies which **3–5 accounts** have active spoken native `.vtt` subtitles, pulls metadata and transcripts directly from TikTok, normalizes performance against each channel's median views, and synthesizes a custom **`niche-playbook.md`** plus a strict **100-point script QA rubric**.
 
 > Looking for the dedicated Indonesian regional storytelling pipeline? Check out [`fakhriariza/bahas-daerah-tiktok`](https://github.com/fakhriariza/bahas-daerah-tiktok). This repository is the **general-purpose English edition** built to work across **any topic or niche**.
 
@@ -32,8 +32,9 @@ Most short-form TikTok scripts fail before the 5-second mark because creators gu
   <img src="./assets/screenshot-workflow.png" alt="Four-step workflow of tiktok-viral-skill" width="100%" />
 </p>
 
-1. **Mode 1 · Audit Any Niche (`tiktok_analyzer.mjs`)**
-   - Pulls profile metrics (`views`, `likes`, `comments`, `shares`, duration, upload timestamp) across benchmark accounts via `yt-dlp`.
+1. **Mode 1 · Auto-Discover & Audit 3–5 Accounts (`tiktok_analyzer.mjs`)**
+   - When given only a topic, discovers 8–12 candidate handles, probes recency, median views, and spoken `.vtt` subtitle availability (`--list-subs`), and auto-selects the top **3–5 verified accounts** (`discovered_accounts.json`).
+   - Pulls profile metrics (`views`, `likes`, `comments`, `shares`, duration, upload timestamp) across selected accounts via `yt-dlp`.
    - Extracts native TikTok `.vtt` transcripts in parallel with second-level timing (`ind`, `eng`, or `auto` detection).
    - Filters out immature uploads (`<18h`) and sponsored/`#ad` clips, then splits clean organic scripts into **WIN (Top 25%) vs. MID vs. FLOP (Bottom 25%)** normalized by each account's median.
 2. **Mode 2 · Auto-Generate Niche Playbooks (`niche-playbook.md`)**
@@ -64,7 +65,22 @@ Built-in adaptation blueprints for **Tech & AI**, **Business & Personal Finance*
 Requires only **Node.js 18+** and **`yt-dlp`** on `PATH` (zero API keys required):
 
 ```bash
-# Run full niche audit (fetch metadata -> pull native .vtt subtitles -> generate playbook & report)
+# 1) Auto-discover & verify 3-5 spoken-VTT accounts from a candidate pool
+node skills/tiktok-viral-skill/scripts/tiktok_analyzer.mjs discover \
+  --niche "Tech & AI" \
+  --candidates h1,h2,h3,h4,h5,h6,h7,h8 \
+  --count 5 \
+  --out-dir .tmp/niche_audit
+
+# 2) Run end-to-end auto-discovery + full audit in one command
+node skills/tiktok-viral-skill/scripts/tiktok_analyzer.mjs full-audit \
+  --candidates h1,h2,h3,h4,h5,h6,h7,h8 \
+  --auto-select 5 \
+  --limit 30 \
+  --niche "Tech & AI" \
+  --out-dir .tmp/niche_audit
+
+# 3) Or audit specific handles directly
 node skills/tiktok-viral-skill/scripts/tiktok_analyzer.mjs full-audit \
   --accounts account1,account2,account3 \
   --limit 40 \
@@ -73,16 +89,18 @@ node skills/tiktok-viral-skill/scripts/tiktok_analyzer.mjs full-audit \
 ```
 
 ### Subcommands
+- `discover`: `--niche "<label>" --out-dir <dir> [--candidates <h1,h2,...>] [--count 5] [--probe-videos 8] [--probe-subs 3]` — probe candidate profiles + `.vtt` subtitle availability and auto-select the top 3–5 accounts.
 - `fetch`: `--accounts <h1,h2> --limit <n> --out-dir <dir>` — fetch profile video metadata into `metadata.json`.
 - `subs`: `--meta <metadata.json> --out-dir <dir> [--concurrency 10]` — download native `.vtt` subtitles in parallel.
 - `analyze`: `--meta <metadata.json> --subs-dir <dir> --out-dir <dir> [--niche "<label>"] [--lang-pref auto|eng|ind]` — generate all reports and auto-playbook files.
-- `full-audit`: runs `fetch` -> `subs` -> `analyze` end-to-end.
+- `full-audit`: runs `(optional discover ->) fetch -> subs -> analyze` end-to-end (accepts `--accounts` or `--candidates --auto-select 5`).
 
 ### Generated Outputs (`--out-dir`)
 
 | File | Description |
 | :--- | :--- |
-| `niche-playbook.md` | Auto-generated niche rules, optimal duration/WPM, top 5 winning hooks, and bottom 5 flop traps. |
+| `discovered_accounts.json` | Ranked candidate scores, VTT hit rates, median views, and `selectedHandles` (when `discover` or `--candidates` is used). |
+| `niche-playbook.md` | Auto-generated niche rules, audited accounts, optimal duration/WPM, top 5 winning hooks, and bottom 5 flop traps. |
 | `report.md` | Account overview, WIN vs. MID vs. FLOP comparison, Duration buckets, WPM bell curve, and CTA matrix. |
 | `win_vs_flop_hooks.txt` | Verbatim `0–5s` hooks and last-`10s` endings across every WIN and FLOP video. |
 | `enriched.json` | Full structured per-video records, parsed cues, and feature flags. |
@@ -119,7 +137,9 @@ cp -R tiktok-viral-skill/skills/tiktok-viral-skill /path/to/your-project/.agents
 
 ## Ready-to-Use Prompts
 
-- **Research a brand-new niche:**
+- **Auto-research a brand-new niche with zero handles provided:**
+  > *"Use `tiktok-viral-skill` to auto-discover and audit 3–5 active spoken TikTok accounts in the Indonesian women's outfit niche, then write me a 55-second script and a 7-day content plan."*
+- **Research specific benchmark accounts:**
   > *"Use `tiktok-viral-skill` to run a full-audit on `@account1`, `@account2`, `@account3` (40 videos each) for the Personal Finance niche, then build me a custom niche playbook."*
 - **Write a fresh script from scratch:**
   > *"Using `tiktok-viral-skill`, write a 55-second Tech & AI TikTok script about why phone batteries degrade overnight, with a contradiction hook, 2 mid-story pivots, and a 1-second debate CTA."*

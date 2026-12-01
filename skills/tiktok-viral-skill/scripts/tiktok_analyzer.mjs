@@ -10,18 +10,21 @@ Usage:
   node tiktok_analyzer.mjs <subcommand> [options]
 
 Subcommands:
+  discover    Probe candidate handles (and optional Bing RSS supplement) to rank & auto-select 3-5 active spoken-VTT accounts
   fetch       Fetch TikTok profile video metadata via yt-dlp --flat-playlist
   subs        Download native TikTok .vtt subtitles in parallel
   analyze     Score WIN vs FLOP scripts and generate report.md + niche-playbook.md
-  full-audit  Run fetch -> subs -> analyze end-to-end
+  full-audit  Run (optional discover ->) fetch -> subs -> analyze end-to-end
 
 Required Flags:
+  discover:   --niche "<label>" --out-dir <dir> [--candidates <h1,h2,...>]
+              [--count 5] [--probe-videos 8] [--probe-subs 3] [--lang-pref auto|ind|eng] [--concurrency 4]
   fetch:      --accounts <h1,h2> --limit <n> --out-dir <dir>
   subs:       --meta <metadata.json> --out-dir <dir> [--concurrency 10]
   analyze:    --meta <metadata.json> --subs-dir <dir> --out-dir <dir>
               [--niche "General TikTok"] [--lang-pref auto|ind|eng] [--min-age-hours 18]
-  full-audit: --accounts <h1,h2> --limit <n> --out-dir <dir>
-              [--niche "General TikTok"] [--lang-pref auto|ind|eng] [--concurrency 10] [--min-age-hours 18]
+  full-audit: (--accounts <h1,h2> | --candidates <h1,h2,...> [--auto-select 5] [--probe-videos 8] [--probe-subs 3])
+              --limit <n> --out-dir <dir> [--niche "General TikTok"] [--lang-pref auto|ind|eng] [--concurrency 10] [--min-age-hours 18]
 `;
 
 const parseFlags = (argv) => {
@@ -104,6 +107,309 @@ const parseVttFile = (filePath) => {
 };
 
 const sanitizeHandle = (handle) => handle.trim().replace(/^@/, "");
+
+const RESERVED_HANDLES = new Set([
+  "discover",
+  "tag",
+  "music",
+  "video",
+  "live",
+  "explore",
+  "foryou",
+  "following",
+  "search",
+  "upload",
+  "login",
+  "about",
+  "legal",
+  "community-guidelines",
+  "tiktok",
+  "business",
+  "creators",
+  "embed",
+]);
+
+function normalizeCandidateToken(token) {
+  let raw = String(token || "").trim();
+  if (!raw) return "";
+  const urlMatch = raw.match(/tiktok\.com\/@([A-Za-z0-9._]{2,24})/i);
+  if (urlMatch) raw = urlMatch[1];
+  raw = sanitizeHandle(raw).replace(/[.,;:!?/\\'"()[\]{}<>]+$/g, "").toLowerCase();
+  if (!/^[a-z0-9._]{2,24}$/.test(raw) || RESERVED_HANDLES.has(raw)) return "";
+  return raw;
+}
+
+function extractHandlesFromText(text) {
+  const found = [];
+  const seen = new Set();
+  const re = /(?:tiktok\.com\/|\/)@([A-Za-z0-9._]{2,24})/gi;
+  for (const match of String(text || "").matchAll(re)) {
+    const clean = normalizeCandidateToken(match[1]);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      found.push(clean);
+    }
+  }
+  return found;
+}
+
+async function supplementCandidatesFromRss(niche) {
+  const query = `site:tiktok.com ${niche}`;
+  const url = `https://www.bing.com/search?format=rss&q=${encodeURIComponent(query)}`;
+  try {
+    const res = await fetch(url, {
+      headers: { "User-Agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return [];
+    const body = await res.text();
+    if (!body.includes("<rss") && !body.includes("<channel")) return [];
+    return extractHandlesFromText(body);
+  } catch {
+    return [];
+  }
+}
+
+async function probeVideoVttLangs(url) {
+  try {
+    const { stdout } = await execFileAsync(
+      "yt-dlp",
+      ["--no-warnings", "--socket-timeout", "10", "--skip-download", "--list-subs", url],
+      { timeout: 22000 }
+    );
+    const langs = [];
+    const seen = new Set();
+    let inSubSection = false;
+    for (const line of stdout.split(/\r?\n/)) {
+      if (/Available\s+(?:subtitles|automatic captions)/i.test(line)) {
+        inSubSection = true;
+        continue;
+      }
+      if (!inSubSection) continue;
+      const m = line.match(/^\s*([a-z]{2,3}(?:-[A-Za-z0-9]+)?)\s+.*\bvtt\b/i);
+      if (m) {
+        const code = m[1];
+        if (!seen.has(code)) {
+          seen.add(code);
+          langs.push(code);
+        }
+      }
+    }
+    return langs;
+  } catch {
+    return [];
+  }
+}
+
+async function runDiscover({
+  niche = "General TikTok",
+  candidatesRaw = "",
+  count = 5,
+  probeVideos = 8,
+  probeSubs = 3,
+  langPref = "auto",
+  concurrency = 4,
+  outDir,
+}) {
+  ensureYtDlp();
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const candidateHandles = [];
+  const seenHandles = new Set();
+  const pushHandle = (raw) => {
+    const clean = normalizeCandidateToken(raw);
+    if (clean && !seenHandles.has(clean)) {
+      seenHandles.add(clean);
+      candidateHandles.push(clean);
+    }
+  };
+
+  if (candidatesRaw) {
+    for (const part of String(candidatesRaw).split(",")) pushHandle(part);
+  }
+
+  if (candidateHandles.length < count) {
+    const rssHandles = await supplementCandidatesFromRss(niche);
+    for (const h of rssHandles) pushHandle(h);
+  }
+
+  if (candidateHandles.length === 0) {
+    throw new Error(
+      "No candidate handles available. Discover 8-12 niche handles via web search and pass --candidates h1,h2,..."
+    );
+  }
+
+  const valid = [];
+  const rejected = [];
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < candidateHandles.length) {
+      const handle = candidateHandles[cursor++];
+      let entries = [];
+      let failReason = null;
+
+      try {
+        const { stdout } = await execFileAsync(
+          "yt-dlp",
+          [
+            "--no-warnings",
+            "--flat-playlist",
+            "--playlist-end",
+            String(probeVideos),
+            "-J",
+            `https://www.tiktok.com/@${handle}`,
+          ],
+          { timeout: 35000 }
+        );
+        const parsed = JSON.parse(stdout);
+        entries = (parsed.entries || []).filter(Boolean);
+      } catch (err) {
+        failReason = err.message ? err.message.split(/\r?\n/)[0] : "yt-dlp profile fetch failed";
+      }
+
+      if (failReason || entries.length < 3) {
+        rejected.push({
+          handle,
+          status: "rejected",
+          reason: failReason || `Only ${entries.length} videos fetched (<3 required)`,
+          fetched: entries.length,
+          score: 0,
+        });
+        continue;
+      }
+
+      const medianViews = median(entries.map((e) => e.view_count || 0));
+      const maxViews = Math.max(0, ...entries.map((e) => e.view_count || 0));
+      const medianDuration = median(entries.map((e) => e.duration || 0));
+      const latestTimestamp = Math.max(0, ...entries.map((e) => e.timestamp || 0));
+      const daysSinceLastPost =
+        latestTimestamp > 0 ? Math.max(0, (Date.now() / 1000 - latestTimestamp) / 86400) : 999;
+
+      const longEntries = entries
+        .filter((e) => (e.duration || 0) >= 20)
+        .sort((a, b) => (b.view_count || 0) - (a.view_count || 0));
+      const chosen = longEntries.slice(0, probeSubs);
+      if (chosen.length < probeSubs) {
+        const chosenIds = new Set(chosen.map((e) => String(e.id)));
+        const backfill = entries
+          .filter((e) => !chosenIds.has(String(e.id)))
+          .sort((a, b) => (b.duration || 0) - (a.duration || 0))
+          .slice(0, probeSubs - chosen.length);
+        chosen.push(...backfill);
+      }
+
+      let vttHitCount = 0;
+      const detectedLangs = [];
+      const seenLangs = new Set();
+
+      for (const e of chosen) {
+        const videoUrl = e.url || e.webpage_url || `https://www.tiktok.com/@${handle}/video/${e.id}`;
+        const langs = await probeVideoVttLangs(videoUrl);
+        if (langs.length > 0) {
+          vttHitCount++;
+          for (const l of langs) {
+            if (!seenLangs.has(l)) {
+              seenLangs.add(l);
+              detectedLangs.push(l);
+            }
+          }
+        }
+      }
+
+      const probedSubsCount = chosen.length;
+      const vttHitRate = probedSubsCount ? vttHitCount / probedSubsCount : 0;
+      const langMatched =
+        langPref === "ind"
+          ? detectedLangs.some((l) => /^(ind|id)\b/i.test(l))
+          : langPref === "eng"
+            ? detectedLangs.some((l) => /^(eng|en)\b/i.test(l))
+            : detectedLangs.length > 0;
+
+      const vttScore = vttHitCount > 0 ? 50 + vttHitRate * 30 + (langMatched ? 10 : 0) : 0;
+      const recencyScore =
+        daysSinceLastPost <= 30 ? 15 : daysSinceLastPost <= 90 ? 10 : daysSinceLastPost <= 180 ? 5 : 0;
+      const durationScore = medianDuration >= 25 && medianDuration <= 120 ? 12 : medianDuration >= 15 ? 6 : 0;
+      const reachScore = Math.min(15, Math.log10(Math.max(10, medianViews)) * 2.5);
+      const score = Number((vttScore + recencyScore + durationScore + reachScore).toFixed(2));
+
+      valid.push({
+        handle,
+        status: "valid",
+        fetched: entries.length,
+        medianViews: Math.round(medianViews),
+        maxViews: Math.round(maxViews),
+        medianDuration: Number(medianDuration.toFixed(1)),
+        daysSinceLastPost: Number(daysSinceLastPost.toFixed(1)),
+        probedSubsCount,
+        vttHitCount,
+        vttHitRate: Number(vttHitRate.toFixed(2)),
+        detectedLangs,
+        langMatched,
+        score,
+      });
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
+
+  valid.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.vttHitCount !== a.vttHitCount) return b.vttHitCount - a.vttHitCount;
+    return b.medianViews - a.medianViews;
+  });
+
+  const selectLimit = Math.max(1, count);
+  const selected = valid.slice(0, selectLimit).map((item) => ({ ...item, status: "selected" }));
+  const standby = valid.slice(selectLimit).map((item) => ({ ...item, status: "standby" }));
+  const selectedHandles = selected.map((item) => item.handle);
+
+  const discoveredPath = path.join(outDir, "discovered_accounts.json");
+  const payload = {
+    niche,
+    requestedCount: count,
+    generatedAt: new Date().toISOString(),
+    selectedHandles,
+    selected,
+    standby,
+    rejected,
+  };
+  fs.writeFileSync(discoveredPath, JSON.stringify(payload, null, 2));
+
+  console.log(`\n[discover] Niche: ${niche} (candidates=${candidateHandles.length}, selected=${selected.length})`);
+  if (selected.length || standby.length) {
+    const summaryRows = [...selected, ...standby].map((x) => [
+      `@${x.handle}`,
+      x.status.toUpperCase(),
+      String(x.score),
+      `${x.vttHitCount}/${x.probedSubsCount}`,
+      x.detectedLangs.join(",") || "-",
+      `${x.medianDuration}s`,
+      x.medianViews.toLocaleString("en-US"),
+      `${x.daysSinceLastPost}d`,
+    ]);
+    console.log(
+      formatMdTable(
+        ["Account", "Status", "Score", "VTT Hits", "Langs", "Med Dur", "Med Views", "Last Post"],
+        summaryRows
+      )
+    );
+  }
+  if (rejected.length) {
+    console.log(`[discover] Rejected (${rejected.length}): ${rejected.map((r) => `@${r.handle} (${r.reason})`).join("; ")}`);
+  }
+
+  const vttVerifiedCount = selected.filter((x) => x.vttHitCount > 0).length;
+  if (vttVerifiedCount < Math.min(3, count)) {
+    console.warn(
+      `[discover] Warning: Only ${vttVerifiedCount} selected accounts had native .vtt subtitles (target >=3). Pass more talking-head/tips candidate handles.`
+    );
+  }
+  console.log(`[discover] Wrote discovery report: ${discoveredPath}`);
+  console.log(`SELECTED_ACCOUNTS=${selectedHandles.join(",")}`);
+
+  return { selectedHandles, discoveredPath };
+}
 
 const looksIndonesian = (text) =>
   /\b(yang|dan|di|ini|itu|kenapa|padahal|karena|nggak|tidak|kamu|kita|jadi|bisa|buat|untuk|adalah)\b/i.test(text);
@@ -441,9 +747,12 @@ function runAnalyze({
     ["Follow CTA", (x) => x.f.endsFollowCTA === 1],
   ]);
 
+  const auditedAccounts = [...new Set(meta.map((m) => `@${m.account}`))];
+
   const reportLines = [
     `# TikTok Niche Audit Report (${niche})`,
     "",
+    `- Audited accounts (${auditedAccounts.length}): ${auditedAccounts.join(", ")}`,
     `- Total videos fetched: **${meta.length}**`,
     `- Clean mature non-ad VTT corpus: **${corpus.length}** (WIN=${wins.length}, MID=${mids.length}, FLOP=${flops.length}; excluded ads=${rows.filter((r) => r.hasVtt && r.isAd).length})`,
     "",
@@ -487,7 +796,8 @@ function runAnalyze({
   const playbookLines = [
     `# Auto-Generated Niche Playbook: ${niche}`,
     "",
-    `Generated from **${meta.length}** videos (**${corpus.length}** clean native VTT scripts; WIN=${wins.length}, FLOP=${flops.length}).`,
+    `- Audited accounts (${auditedAccounts.length}): ${auditedAccounts.join(", ")}`,
+    `- Generated from **${meta.length}** videos (**${corpus.length}** clean native VTT scripts; WIN=${wins.length}, FLOP=${flops.length}).`,
     "",
     "## 1. Niche Guardrails",
     `- **Best-Performing Duration Window**: **${bestDur ? bestDur.label : "50-65s"}** (Median ${bestDur ? bestDur.medRel : "N/A"}, WIN median=${median(wins.map((x) => x.duration)).toFixed(0)}s vs FLOP=${median(flops.map((x) => x.duration)).toFixed(0)}s).`,
@@ -556,7 +866,17 @@ async function main() {
     process.exit(0);
   }
 
-  if (cmd === "fetch") {
+  if (cmd === "discover") {
+    const outDir = path.resolve(requireFlag(flags, "out-dir"));
+    const niche = flags.niche ? String(flags.niche) : "General TikTok";
+    const candidatesRaw = flags.candidates && flags.candidates !== true ? String(flags.candidates) : "";
+    const count = flags.count ? Number(flags.count) : 5;
+    const probeVideos = flags["probe-videos"] ? Number(flags["probe-videos"]) : 8;
+    const probeSubs = flags["probe-subs"] ? Number(flags["probe-subs"]) : 3;
+    const langPref = flags["lang-pref"] ? String(flags["lang-pref"]) : "auto";
+    const concurrency = flags.concurrency ? Number(flags.concurrency) : 4;
+    await runDiscover({ niche, candidatesRaw, count, probeVideos, probeSubs, langPref, concurrency, outDir });
+  } else if (cmd === "fetch") {
     const accountsRaw = requireFlag(flags, "accounts");
     const limit = Number(requireFlag(flags, "limit"));
     const outDir = path.resolve(requireFlag(flags, "out-dir"));
@@ -575,13 +895,39 @@ async function main() {
     const minAgeHours = flags["min-age-hours"] ? Number(flags["min-age-hours"]) : 18;
     runAnalyze({ metaPath, subsDir, outDir, niche, langPref, minAgeHours });
   } else if (cmd === "full-audit") {
-    const accountsRaw = requireFlag(flags, "accounts");
     const limit = Number(requireFlag(flags, "limit"));
     const outDir = path.resolve(requireFlag(flags, "out-dir"));
     const niche = flags.niche ? String(flags.niche) : "General TikTok";
     const langPref = flags["lang-pref"] ? String(flags["lang-pref"]) : "auto";
     const concurrency = flags.concurrency ? Number(flags.concurrency) : 10;
     const minAgeHours = flags["min-age-hours"] ? Number(flags["min-age-hours"]) : 18;
+
+    let accountsRaw = flags.accounts && flags.accounts !== true ? String(flags.accounts) : "";
+    if (!accountsRaw) {
+      const candidatesRaw = flags.candidates && flags.candidates !== true ? String(flags.candidates) : "";
+      const count = flags["auto-select"]
+        ? Number(flags["auto-select"])
+        : flags.count
+          ? Number(flags.count)
+          : 5;
+      const probeVideos = flags["probe-videos"] ? Number(flags["probe-videos"]) : 8;
+      const probeSubs = flags["probe-subs"] ? Number(flags["probe-subs"]) : 3;
+      const { selectedHandles } = await runDiscover({
+        niche,
+        candidatesRaw,
+        count,
+        probeVideos,
+        probeSubs,
+        langPref,
+        concurrency: Math.min(concurrency, 4),
+        outDir,
+      });
+      if (!selectedHandles.length) {
+        throw new Error("Auto-discovery returned 0 valid handles. Provide more candidate handles via --candidates.");
+      }
+      accountsRaw = selectedHandles.join(",");
+    }
+
     const metaPath = await runFetch({ accountsRaw, limit, outDir });
     const subsDir = await runSubs({ metaPath, outDir, concurrency });
     runAnalyze({ metaPath, subsDir, outDir, niche, langPref, minAgeHours });
